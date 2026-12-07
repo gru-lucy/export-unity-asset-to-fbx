@@ -71,7 +71,7 @@ namespace UnityModelTool
                     }
                     else if (haveKey && line.StartsWith("        ", StringComparison.Ordinal) && line.Length > 8 && line[8] != ' ') KeyField(line.Substring(8));
                     else if (line.StartsWith("    attribute: ", StringComparison.Ordinal)) { EndKey(); attr = line.Substring(15).Trim(); }
-                    else if (line.StartsWith("    path: ", StringComparison.Ordinal)) path = line.Substring(10).Trim();
+                    else if (line.StartsWith("    path: ", StringComparison.Ordinal)) path = PathKey(line.Substring(10).Trim());
                     continue;
                 }
                 if (line.StartsWith("    m_StartTime: ", StringComparison.Ordinal)) d.Start = Num(line, 17);

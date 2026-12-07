@@ -32,7 +32,7 @@ namespace UnityModelTool
                     while ((line = r.ReadLine()) != null)
                     {
                         if (line.StartsWith("  m_FloatCurves:", StringComparison.Ordinal)) break;
-                        if (line.StartsWith("    path: ", StringComparison.Ordinal)) set.Add(line.Substring(10).Trim());
+                        if (line.StartsWith("    path: ", StringComparison.Ordinal)) set.Add(UnityReader.PathKey(line.Substring(10).Trim()));
                     }
                 }
             }

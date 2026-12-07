@@ -216,13 +216,53 @@ namespace UnityModelTool
                 Warnings.Add($"{scene.Name}: {humanoidClips} humanoid (muscle) clips without a usable humanoid Avatar: only extra bones are animated");
         }
 
-        /// <summary>Path (relative to <paramref name="owner"/>) of every node under it, as animation curves name them.</summary>
-        static Dictionary<string, int> NodePaths(Scene scene, int owner)
+        static uint[] _crcTable;
+
+        /// <summary>CRC-32 (zlib's) of the UTF-8 text: what Unity stores as an animation path's hash.</summary>
+        internal static uint Crc32(string s)
+        {
+            if (_crcTable == null)
+            {
+                var t = new uint[256];
+                for (uint n = 0; n < 256; n++)
+                {
+                    uint c = n;
+                    for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+                    t[n] = c;
+                }
+                _crcTable = t;
+            }
+            uint crc = 0xFFFFFFFFu;
+            foreach (byte b in System.Text.Encoding.UTF8.GetBytes(s)) crc = _crcTable[(crc ^ b) & 0xFF] ^ (crc >> 8);
+            return ~crc;
+        }
+
+        static readonly System.Text.RegularExpressions.Regex HashedPath =
+            new System.Text.RegularExpressions.Regex(@"^path_0x([0-9A-Fa-f]{1,8})_", System.Text.RegularExpressions.RegexOptions.Compiled);
+
+        /// <summary>
+        /// The key a clip's curve path is looked up by. Some ripped clips lost their path strings and keep only Unity's
+        /// hash of them, written as "path_0x7235DA0A_PvtnLiL" (Grim Soul: deer, pet cat...): those become "#7235DA0A",
+        /// which <see cref="NodePaths"/> also lists for every node (CRC-32 of its path). Other paths stay as they are.
+        /// </summary>
+        internal static string PathKey(string path)
+        {
+            var m = HashedPath.Match(path);
+            return m.Success ? "#" + Convert.ToUInt32(m.Groups[1].Value, 16).ToString("X8") : path;
+        }
+
+        /// <summary>
+        /// Path (relative to <paramref name="owner"/>) of every node under it, as animation curves name them, plus the
+        /// hashed form of each path (see <see cref="PathKey"/>).
+        /// </summary>
+        internal static Dictionary<string, int> NodePaths(Scene scene, int owner)
         {
             var byPath = new Dictionary<string, int>();
             void Walk(int node, string path)
             {
                 byPath[path] = node;
+                string hash = "#" + Crc32(path).ToString("X8");
+                if (!byPath.ContainsKey(hash)) byPath[hash] = node;
                 foreach (int ch in scene.Nodes[node].Children)
                     Walk(ch, path.Length == 0 ? scene.Nodes[ch].Name : path + "/" + scene.Nodes[ch].Name);
             }
@@ -239,7 +279,7 @@ namespace UnityModelTool
         static (bool humanoid, bool used) ClipHeader(string file, Dictionary<string, int> byPath, HashSet<string> humanBones)
         {
             var paths = new List<string>();
-            bool humanoid = false;
+            bool root = false, muscle = false;
             using (var r = new StreamReader(file))
             {
                 string line;
@@ -249,17 +289,27 @@ namespace UnityModelTool
                     if (inTransforms)
                     {
                         if (line.StartsWith("  m_FloatCurves:", StringComparison.Ordinal)) inTransforms = false;
-                        else if (line.StartsWith("    path: ", StringComparison.Ordinal)) paths.Add(line.Substring(10).Trim());
+                        else if (line.StartsWith("    path: ", StringComparison.Ordinal)) paths.Add(PathKey(line.Substring(10).Trim()));
                     }
-                    else if (line.Contains("attribute: RootT.") || line.Contains("attribute: RootQ.")) { humanoid = true; break; }
+                    else if (line.Contains("attribute: RootT.") || line.Contains("attribute: RootQ.")) root = true;
+                    else if (line.StartsWith("    attribute: ", StringComparison.Ordinal) && IsMuscle(line.Substring(15).Trim())) muscle = true;
                     else if (line.StartsWith("  m_PPtrCurves:", StringComparison.Ordinal) || line.StartsWith("  m_EditorCurves:", StringComparison.Ordinal)) break;
+                    if (root && muscle) break;
                 }
             }
+            // RootT/RootQ alone is a generic clip with root motion (Grim Soul's deer): only muscle curves make it humanoid
+            bool humanoid = root && muscle;
             var skip = humanoid ? humanBones : null;
             foreach (string p in paths)
                 if (byPath.ContainsKey(p) && (skip == null || !skip.Contains(LastSegment(p)))) return (humanoid, true);
             return (humanoid, false);
         }
+
+        /// <summary>A humanoid muscle / goal curve name ("Spine Front-Back", "Left Arm Down-Up", "LeftHandT.x"...).</summary>
+        static bool IsMuscle(string attribute) =>
+            attribute.Contains(" ") || attribute.Contains("-")
+            || attribute.StartsWith("LeftHand", StringComparison.Ordinal) || attribute.StartsWith("RightHand", StringComparison.Ordinal)
+            || attribute.StartsWith("LeftFoot", StringComparison.Ordinal) || attribute.StartsWith("RightFoot", StringComparison.Ordinal);
 
         static string LastSegment(string path) { int i = path.LastIndexOf('/'); return i < 0 ? path : path.Substring(i + 1); }
 
@@ -321,23 +371,30 @@ namespace UnityModelTool
 
         void AddClip(YNode reference, List<ClipRef> list) => AddClip(reference.Guid, reference.FileId, list);
 
-        /// <summary>Every clip a controller can play: all motion references, including blend trees and overrides.</summary>
-        void ControllerClips(string controllerGuid, List<ClipRef> list, int depth)
+        /// <summary>
+        /// Every clip a controller can play: all motion references, including blend trees and overrides. An override
+        /// controller plays its override clips in place of the originals they replace (as Unity does), plus the base
+        /// controller's clips that are not overridden.
+        /// </summary>
+        void ControllerClips(string controllerGuid, List<ClipRef> list, int depth, HashSet<string> overridden = null)
         {
             string f = _index.PathOf(controllerGuid);
             if (f == null || depth > 3 || ModelAsset.IsModelFile(f)) return;
+            string Key(YNode r) => r.Guid + ":" + r.FileId;
+            void Add(YNode r) { if (overridden == null || !overridden.Contains(Key(r))) AddClip(r, list); }
             foreach (var d in Docs(f))
             {
-                if (d.Type == "AnimatorState") AddClip(d.Body["m_Motion"], list);
-                else if (d.Type == "BlendTree") foreach (var c in d.Body["m_Childs"].Items) AddClip(c["m_Motion"], list);
+                if (d.Type == "AnimatorState") Add(d.Body["m_Motion"]);
+                else if (d.Type == "BlendTree") foreach (var c in d.Body["m_Childs"].Items) Add(c["m_Motion"]);
                 else if (d.Type == "AnimatorOverrideController")
                 {
+                    var skip = new HashSet<string>(overridden ?? Enumerable.Empty<string>());
                     foreach (var c in d.Body["m_Clips"].Items)
                     {
-                        AddClip(c["m_OverrideClip"], list);
-                        AddClip(c["m_OriginalClip"], list);
+                        var over = c["m_OverrideClip"];
+                        if (over.FileId != 0 && _index.PathOf(over.Guid) != null) { Add(over); skip.Add(Key(c["m_OriginalClip"])); }
                     }
-                    ControllerClips(d.Body["m_Controller"].Guid, list, depth + 1);
+                    ControllerClips(d.Body["m_Controller"].Guid, list, depth + 1, skip);
                 }
             }
         }
@@ -874,21 +931,14 @@ namespace UnityModelTool
             clip.Loop = settings["m_LoopTime"].Str == "1";
 
             // node lookup by path relative to the owner
-            var byPath = new Dictionary<string, int>();
-            void Walk(int node, string path)
-            {
-                byPath[path] = node;
-                foreach (int ch in scene.Nodes[node].Children)
-                    Walk(ch, path.Length == 0 ? scene.Nodes[ch].Name : path + "/" + scene.Nodes[ch].Name);
-            }
-            Walk(owner, "");
+            var byPath = NodePaths(scene, owner);
 
             var curves = new Dictionary<int, (Curve t, Curve r, Curve e, Curve s, int order)>();
             void Add(string list, int kind)
             {
                 foreach (var item in c[list].Items)
                 {
-                    if (!byPath.TryGetValue(item["path"].Str, out int node)) continue;
+                    if (!byPath.TryGetValue(PathKey(item["path"].Str), out int node)) continue;
                     if (skipBones != null && skipBones.Contains(scene.Nodes[node].Name)) continue;
                     var curve = new Curve(item["curve"], kind == 1 ? 4 : 3);
                     if (curve.Keys.Count == 0) continue;

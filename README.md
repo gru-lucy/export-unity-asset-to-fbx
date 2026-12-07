@@ -23,6 +23,33 @@ install: it runs on .NET Framework 4.8, which ships with Windows 10 and 11.
   `.mat` instead (for example the game's own); then only its textures are replaced: `_MainTex`, plus `_AlphaR` as a
   generated alpha map if the template has that slot.
 
+- **Replace model in game**: select a game prefab in the list (e.g. `Bear.prefab`), click "Replace model in game…" and
+  pick a new FBX. The prefab is changed in place, so the game and everything that links to it keep working:
+  - kept: the prefab file and its GUID, the root, every gameplay part (NavMeshAgent, colliders, triggers, minimap
+    icon, sound/effect slots) and the Animator with the game's controller logic
+  - replaced: the skinned mesh(es) and their skeleton. Ragdoll parts (Rigidbody, colliders, joints) and objects that
+    hung on old bones move to the matching new bone: the same name, or the same body part and side in another naming
+    style (`Thigh.L` = `L Thigh` = `LeftUpLeg`, `Shin` = `Calf`, `Chest` = the top `Spine2`). A joint whose partner
+    bone has no match joins the nearest body above it. New objects take the layer and tag of the ones they replace
+    (Grim Soul's ragdoll needs its bones on the EnemyRagdoll layer to hit the ground).
+  - ragdoll colliders:
+    - same skeleton (your mesh on the original bones): the designer's colliders are kept and follow the change of the
+      mesh around each bone. An unchanged mesh keeps them exactly.
+    - another skeleton: each box/capsule/sphere is sized to the part of the new mesh its bone moves, or shaped along
+      the bone when it moves too little mesh to measure. Joints get the new bone positions. Mesh colliders keep their
+      shape.
+  - animations: an override controller swaps each clip of the game's controller for the FBX take with the same name
+    (`Idle`, `Bear_Idle` or `Armature|Idle` all fill `Bear_Idle`). A state without a take keeps its old clip if that
+    clip moves the new skeleton; otherwise it plays the FBX's idle take (so the model never freezes in its bind
+    pose). The log lists each case.
+  - the material is the game's own, with the FBX's texture
+  - new files go to `NAME_Model\` beside the prefab. The original is saved once to `ModelToolBackup~\NAME.prefab`
+    (Unity ignores `~` folders): copy it back to undo.
+
+  Easiest path: export the original to FBX, build the new model on the same skeleton (same bone names), keep the
+  take names, export FBX. With your own skeleton everything still plays, but ragdoll bodies need bones with the old
+  names. Flat prefabs only, which covers all Grim Soul mobs; nested prefabs are refused.
+
 ## Any project layout
 
 Assets are found by guid through their `.meta` files, never by folder. So meshes, clips, controllers and materials can
@@ -50,6 +77,9 @@ live anywhere under the opened folder. It reads:
     showcase animations).
   - Clips bind from the Animator's node, or from the node under it where their paths resolve (for Animators placed
     above the rig).
+  - Ripped clips that kept only the hash of their bone paths (`path: path_0x7235DA0A_...`, e.g. Grim Soul's deer and
+    pet cat) are bound by hashing every bone path (Unity's CRC-32).
+  - An override controller plays its override clips in place of the ones they replace.
 - FBX files can be binary (any version) or ASCII.
 
 When a prefab's Animator has no controller, the game assigns one from code, and nothing in the files names it. The tool
@@ -79,6 +109,7 @@ What doesn't carry over:
 ```
 UnityModelTool.exe --export <unity folder> <output folder> [prefab or sub-folder]
 UnityModelTool.exe --import <output folder> <file.fbx>... [--template <material.mat>]
+UnityModelTool.exe --replace <game prefab> <new model.fbx> [--root <unity folder>]   (Replace model in game)
 UnityModelTool.exe --render <model.prefab|model.fbx|scene.unity> <out.png> [--root <unity folder>] [--clip NAME|N]
                    [--time S] [--yaw DEG] [--only NODE] [--add <controller|anim|fbx>]
 UnityModelTool.exe --dump <model.prefab|model.fbx|scene.unity> [--root <unity folder>]   (prints the hierarchy)
@@ -104,6 +135,7 @@ Source files:
 - `FbxIO`: FBX binary writer, binary + ASCII reader
 - `FbxExporter` / `FbxImporter`: scene ↔ FBX
 - `UnityWriter`: scene → Unity assets
+- `ModelReplacer`: a new FBX into an existing game prefab, in place
 - `Viewer`: WPF 3D view with CPU skinning
 - `MainWindow`
 - `App`: entry point and command line

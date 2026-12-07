@@ -14,6 +14,7 @@ namespace UnityModelTool
     /// Entry point. With no arguments (or a folder/FBX path) it opens the window. Command line, for scripts:
     ///   UnityModelTool.exe --export &lt;unity folder&gt; &lt;output folder&gt; [prefab or sub-folder]
     ///   UnityModelTool.exe --import &lt;output folder&gt; &lt;file.fbx&gt;... [--template &lt;material.mat&gt;]
+    ///   UnityModelTool.exe --replace &lt;game prefab&gt; &lt;new model.fbx&gt; [--root &lt;unity folder&gt;]
     ///   UnityModelTool.exe --render &lt;model.prefab|model.fbx&gt; &lt;out.png&gt; [--root &lt;unity folder&gt;] [--clip N] [--time S] [--yaw D]
     /// Messages go to the console the tool was started from and to &lt;output&gt;\unity-model-tool.log.
     /// </summary>
@@ -81,6 +82,16 @@ namespace UnityModelTool
                             Action<string> write = s => { lock (log) { Console.WriteLine(s); log.WriteLine(s); } };
                             write(Jobs.ImportFbx(files, outDir, template, null, write, CancellationToken.None));
                         }
+                        return 0;
+                    }
+                case "--replace":
+                    {
+                        // --replace <game prefab> <new model.fbx> [--root <unity folder>]
+                        string prefab = Path.GetFullPath(args[1]), fbx = Path.GetFullPath(args[2]);
+                        string root = Opt(args, "--root") ?? ModelReplacer.AssetsRootOf(prefab)
+                                      ?? throw new Exception("the prefab is not inside an Assets folder: give --root <unity folder>");
+                        var index = new GuidIndex(root);
+                        Console.WriteLine(ModelReplacer.Replace(index, prefab, fbx, Console.WriteLine));
                         return 0;
                     }
                 case "--render":

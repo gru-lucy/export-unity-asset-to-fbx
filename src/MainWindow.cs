@@ -67,6 +67,8 @@ namespace UnityModelTool
             Act("Export selected to FBX…", "The selected prefab or folder → .fbx", (s, e) => ExportFbx(SelectedPath()), true);
             bar.Children.Add(new Separator { Width = 12, Visibility = Visibility.Hidden });
             Act("FBX → Unity assets…", "Convert FBX files into Unity .prefab, mesh .asset, .anim, .mat, .png (+ .meta)", (s, e) => ImportFbx());
+            Act("Replace model in game…", "Put a new FBX's mesh, skeleton and animations into the selected game prefab, in place: " +
+                "its gameplay parts, controller logic and links stay; takes replace the states of the same name", (s, e) => ReplaceModel(), true);
             foreach (var b in _actions) b.IsEnabled = false;
 
             // ---- left: filter + tree + info
@@ -475,6 +477,46 @@ namespace UnityModelTool
                 string outDir = d.SelectedPath;
                 await RunJob("Converting", (p, l, c) => Jobs.ImportFbx(files, outDir, template, p, l, c), outDir);
             }
+        }
+
+        /// <summary>The selected game prefab gets the mesh, skeleton and animations of an FBX the user picks (ModelReplacer).</summary>
+        async void ReplaceModel()
+        {
+            string prefab = SelectedPath();
+            if (_index == null || prefab == null || !prefab.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase))
+            {
+                MessageBox.Show(this, "Select the game prefab to replace in the list first (for example Bear.prefab).", Title);
+                return;
+            }
+            var d = new Microsoft.Win32.OpenFileDialog { Filter = "FBX files (*.fbx)|*.fbx", Title = "New model for " + Path.GetFileName(prefab) };
+            if (d.ShowDialog(this) != true) return;
+            string fbx = d.FileName;
+            string name = Path.GetFileNameWithoutExtension(prefab);
+            if (MessageBox.Show(this,
+                    $"Replace the model of {Path.GetFileName(prefab)} with {Path.GetFileName(fbx)}?\n\n" +
+                    "• The prefab is changed in place: its gameplay parts (AI, colliders, triggers, icons), its Animator logic and every link to it stay.\n" +
+                    "• The mesh and skeleton come from the FBX; ragdoll parts move to bones with the same names.\n" +
+                    "• FBX takes replace the animations of the same names (e.g. \"Idle\" or \"" + name + "_Idle\" for " + name + "_Idle).\n" +
+                    $"• New files go to {name}_Model\\ beside it; the original prefab is saved once in ModelToolBackup~\\.",
+                    Title, MessageBoxButton.OKCancel) != MessageBoxResult.OK) return;
+            _cts = null;
+            Busy(true);
+            Status("Replacing the model of " + Path.GetFileName(prefab) + "…");
+            try
+            {
+                var lines = new List<string>();
+                string summary = await Task.Run(() => ModelReplacer.Replace(_index, prefab, fbx, s => { lock (lines) lines.Add(s); }));
+                foreach (string l in lines) Log(l);
+                // the new files must be known to the GUID index before the prefab can be shown
+                var index = await Task.Run(() => new GuidIndex(_root));
+                _index = index;
+                UnityReader.ClearModels();
+                Status(summary);
+                LoadModel(prefab);
+                MessageBox.Show(this, summary + "\n\n" + string.Join("\n", lines.Take(14)) + (lines.Count > 14 ? "\n…" : ""), Title);
+            }
+            catch (Exception e) { Log("FAILED replacing: " + e); Status("Can't replace: " + e.Message); MessageBox.Show(this, e.Message, Title); }
+            finally { Busy(false); }
         }
 
         async Task RunJob(string verb, Func<Action<int, int, string>, Action<string>, CancellationToken, string> job, string outDir)
