@@ -68,6 +68,9 @@ namespace UnityModelTool
             // one top model in a Y-up metre file: it is the root itself (no wrapper node, as the file came from Unity)
             bool plain = tops.Count == 1 && Math.Abs(unit - 1) < 1e-6 && IsIdentity(axes);
             int root = -1;
+            scene.FbxWrapper = !plain;
+            scene.FbxUnit = unit;
+            scene.FbxAxes = axes;
             if (!plain)
             {
                 root = scene.AddNode(scene.Name, -1);
@@ -520,7 +523,7 @@ namespace UnityModelTool
                 start = ls.L(4) / TicksPerSecond;
                 stop = le.L(4) / TicksPerSecond;
             }
-            var clip = new Clip { Name = stack.Name, Fps = (float)fps, Length = (float)Math.Max(0, stop - start) };
+            var clip = new Clip { Name = stack.Name, Fps = (float)fps, Length = (float)Math.Max(0, stop - start), Start = (float)start };
             int frames = Math.Max(2, (int)Math.Ceiling(clip.Length * fps - 1e-4) + 1);
 
             foreach (var kv in anim)

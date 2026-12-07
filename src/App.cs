@@ -84,7 +84,27 @@ namespace UnityModelTool
                         return 0;
                     }
                 case "--render":
-                    return Render(args[1], args[2], Opt(args, "--root"), Opt(args, "--clip"), Opt(args, "--time"), Opt(args, "--yaw"));
+                    return Render(args[1], args[2], Opt(args, "--root"), Opt(args, "--clip"), Opt(args, "--time"), Opt(args, "--yaw"), Opt(args, "--only"), Opt(args, "--add"));
+                case "--dump":
+                    {
+                        // prints a prefab / scene / model hierarchy as the tool reads it: --dump <file> [--root <unity folder>]
+                        string file = args[1], root = Opt(args, "--root");
+                        var reader = new UnityReader(new GuidIndex(root ?? Path.GetDirectoryName(file)));
+                        var s = file.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase) ? reader.ReadModelFile(file) : reader.ReadPrefab(file);
+                        foreach (var w in reader.Warnings) Console.WriteLine("warning: " + w);
+                        var world = s.WorldMatrices();
+                        void Print(int i, string indent)
+                        {
+                            var n = s.Nodes[i];
+                            var p = world[i].MultiplyPoint(V3.Zero);
+                            string mesh = n.Mesh >= 0 ? $"  mesh {s.Meshes[n.Mesh].Name} ({s.Meshes[n.Mesh].Positions.Length} v{(n.Bones != null ? $", {n.Bones.Count(b => b >= 0)}/{n.Bones.Length} bones" : "")}) mats [{string.Join(", ", n.Materials.Select(m => m >= 0 ? s.Materials[m].Name : "-"))}]" : "";
+                            Console.WriteLine($"{indent}{n.Name}{(n.Active ? "" : " (inactive)")} @({p.X:0.##}, {p.Y:0.##}, {p.Z:0.##}){mesh}");
+                            foreach (int c in n.Children) Print(c, indent + "  ");
+                        }
+                        for (int i = 0; i < s.Nodes.Count; i++) if (s.Nodes[i].Parent < 0) Print(i, "");
+                        Console.WriteLine($"clips: {string.Join(", ", s.Clips.Select(c => $"{c.Name} {c.Length:0.##}s/{c.Tracks.Count} tracks"))}");
+                        return 0;
+                    }
                 case "--humancheck":
                     // checks the humanoid formulas against an Avatar asset's own T-pose and body data
                     foreach (string f in args.Skip(1))
@@ -100,15 +120,29 @@ namespace UnityModelTool
         }
 
         /// <summary>Renders a model with the viewer into a PNG (for checking results without the window).</summary>
-        static int Render(string model, string png, string root, string clipArg, string timeArg, string yawArg)
+        static int Render(string model, string png, string root, string clipArg, string timeArg, string yawArg, string only = null, string add = null)
         {
             Scene scene;
-            if (model.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase)) scene = FbxImporter.Read(model);
+            bool fbx = model.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
+            if (fbx && root == null) scene = FbxImporter.Read(model);
             else
             {
                 var reader = new UnityReader(new GuidIndex(root ?? Path.GetDirectoryName(model)));
-                scene = reader.ReadPrefab(model);
+                scene = fbx ? reader.ReadModelFile(model) : reader.ReadPrefab(model);
+                if (add != null) Console.WriteLine($"added {reader.AddAnimations(scene, add)} clips from {Path.GetFileName(add)}");
                 foreach (var w in reader.Warnings) Console.WriteLine("warning: " + w);
+            }
+            if (only != null)
+            {
+                // --only NODE: draw just that node's subtree (scenes are big)
+                int keep = scene.Nodes.FindIndex(n => n.Name == only);
+                if (keep < 0) throw new Exception("no node named " + only);
+                for (int i = 0; i < scene.Nodes.Count; i++)
+                {
+                    int a = i;
+                    while (a >= 0 && a != keep) a = scene.Nodes[a].Parent;
+                    if (a < 0) scene.Nodes[i].Mesh = -1;
+                }
             }
             Console.WriteLine($"{scene.Name}: {scene.Nodes.Count} nodes, {scene.Meshes.Count} meshes, {scene.Materials.Count} materials, clips: {string.Join(", ", scene.Clips.Select(c => c.Name + " " + c.Length.ToString("0.00") + "s"))}");
             var tex = Viewer.LoadTextures(scene, w => Console.WriteLine("warning: " + w));

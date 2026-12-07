@@ -134,13 +134,22 @@ namespace UnityModelTool
                     brush = new SolidColorBrush(Color.FromScRgb(1, c[0], c[1], c[2]));
                     brush.Freeze();
                 }
-                m = new DiffuseMaterial(brush);
+                bool effect = mi >= 0 && mi < scene.Materials.Count && scene.Materials[mi].Effect;
+                if (effect)
+                {
+                    if (tex == null) { brush = brush.Clone(); brush.Opacity = 0.4; brush.Freeze(); }
+                    m = new MaterialGroup { Children = { new DiffuseMaterial(brush), new EmissiveMaterial(brush) } };
+                }
+                else m = new DiffuseMaterial(brush);
                 m.Freeze();
                 mats[mi] = m;
                 return m;
             }
 
-            for (int i = 0; i < scene.Nodes.Count; i++)
+            // see-through effect parts go last: WPF blends against what is already drawn
+            bool IsEffect(SceneNode nd) => nd.Materials.Count > 0 && nd.Materials.All(x => x >= 0 && x < scene.Materials.Count && scene.Materials[x].Effect);
+            var order = Enumerable.Range(0, scene.Nodes.Count).OrderBy(i => IsEffect(scene.Nodes[i]) ? 1 : 0).ToList();
+            foreach (int i in order)
             {
                 var n = scene.Nodes[i];
                 if (n.Mesh < 0 || !n.Active) continue;
@@ -199,7 +208,7 @@ namespace UnityModelTool
             foreach (var m in scene.Materials)
             {
                 BitmapSource bs = null;
-                string key = (m.Texture ?? "") + "|" + (m.AlphaTexture ?? "") + "|" + m.AlphaCut;
+                string key = (m.Texture ?? "") + "|" + (m.AlphaTexture ?? "") + "|" + m.AlphaCut + "|" + m.Effect;
                 if ((m.Texture != null || m.AlphaTexture != null) && !cache.TryGetValue(key, out bs))
                 {
                     try
@@ -212,6 +221,7 @@ namespace UnityModelTool
                         }
                         else b = Images.Merge(m.Texture != null && File.Exists(m.Texture) ? m.Texture : null,
                                               m.AlphaTexture != null && File.Exists(m.AlphaTexture) ? m.AlphaTexture : null, !m.AlphaCut);
+                        if (m.Effect) b = EffectAlpha(b);
                         using (b)
                         using (var ms = new MemoryStream())
                         {
@@ -234,6 +244,30 @@ namespace UnityModelTool
                 list.Add(bs);
             }
             return list;
+        }
+
+        /// <summary>
+        /// Effect textures without alpha (noise, gradients drawn additively in the game): brightness becomes opacity,
+        /// so dark parts vanish and bright parts glow. Textures that have alpha keep it.
+        /// </summary>
+        static System.Drawing.Bitmap EffectAlpha(System.Drawing.Bitmap src)
+        {
+            int[] px = Images.Pixels(src, src.Width, src.Height);
+            bool hasAlpha = false;
+            for (int i = 0; i < px.Length && !hasAlpha; i++) hasAlpha = ((uint)px[i] >> 24) < 250;
+            if (hasAlpha) return src;
+            for (int i = 0; i < px.Length; i++)
+            {
+                int r = (px[i] >> 16) & 255, g = (px[i] >> 8) & 255, bl = px[i] & 255;
+                int a = Math.Max(r, Math.Max(g, bl)) / 3;
+                px[i] = (a << 24) | (px[i] & 0xFFFFFF);
+            }
+            var o = new System.Drawing.Bitmap(src.Width, src.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            var bd = o.LockBits(new System.Drawing.Rectangle(0, 0, o.Width, o.Height), ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+            System.Runtime.InteropServices.Marshal.Copy(px, 0, bd.Scan0, px.Length);
+            o.UnlockBits(bd);
+            src.Dispose();
+            return o;
         }
 
         static System.Drawing.Bitmap OpaqueCopy(System.Drawing.Bitmap src, bool opaque)

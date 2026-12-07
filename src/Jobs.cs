@@ -26,36 +26,54 @@ namespace UnityModelTool
             // clips and textures); inside a folder the prefabs go one by one
             var groups = prefabs.GroupBy(p => Path.GetDirectoryName(p), StringComparer.OrdinalIgnoreCase).ToList();
             var options = new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1) };
+            // big scenes (showcases with several heroes and all their clips) can run out of memory while other folders
+            // are loaded too: those are redone one at a time at the end
+            var retry = new System.Collections.Concurrent.ConcurrentBag<string>();
+
+            void Export(UnityReader reader, string prefab, Dictionary<string, string> texDone, bool last)
+            {
+                string dir = Path.Combine(outDir, Relative(root, Path.GetDirectoryName(prefab)));
+                try
+                {
+                    reader.Warnings.Clear();
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    var scene = reader.ReadPrefab(prefab);
+                    long readMs = sw.ElapsedMilliseconds;
+                    if (!last && reader.Warnings.Any(w => w.Contains(nameof(OutOfMemoryException)))) { retry.Add(prefab); return; }
+                    foreach (string w in reader.Warnings) log?.Invoke("  warning: " + w);
+                    if (scene.Meshes.Count == 0) { Interlocked.Increment(ref skipped); return; }
+                    Directory.CreateDirectory(dir);
+                    string fbx = Path.Combine(dir, scene.Name + ".fbx");
+                    FbxExporter.Write(scene, fbx, m => TextureFor(scene.Materials[m], dir, texDone, log));
+                    Interlocked.Increment(ref done);
+                    log?.Invoke($"{Relative(root, prefab)} -> {Relative(outDir, fbx)}  ({scene.Meshes.Count} mesh, {scene.Clips.Count} animations; read {readMs} ms, write {sw.ElapsedMilliseconds - readMs} ms)");
+                }
+                catch (OutOfMemoryException) when (!last) { retry.Add(prefab); }
+                catch (Exception e)
+                {
+                    Interlocked.Increment(ref failed);
+                    log?.Invoke($"FAILED {Relative(root, prefab)}: {e.Message}");
+                }
+            }
+
             System.Threading.Tasks.Parallel.ForEach(groups, options, (group, state) =>
             {
                 var reader = new UnityReader(index);
                 var texDone = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                string dir = Path.Combine(outDir, Relative(root, group.Key));
                 foreach (string prefab in group)
                 {
                     if (cancel.IsCancellationRequested) { state.Stop(); return; }
                     progress?.Invoke(Interlocked.Increment(ref i), prefabs.Count, prefab);
-                    try
-                    {
-                        reader.Warnings.Clear();
-                        var sw = System.Diagnostics.Stopwatch.StartNew();
-                        var scene = reader.ReadPrefab(prefab);
-                        long readMs = sw.ElapsedMilliseconds;
-                        foreach (string w in reader.Warnings) log?.Invoke("  warning: " + w);
-                        if (scene.Meshes.Count == 0) { Interlocked.Increment(ref skipped); continue; }
-                        Directory.CreateDirectory(dir);
-                        string fbx = Path.Combine(dir, scene.Name + ".fbx");
-                        FbxExporter.Write(scene, fbx, m => TextureFor(scene.Materials[m], dir, texDone, log));
-                        Interlocked.Increment(ref done);
-                        log?.Invoke($"{Relative(root, prefab)} -> {Relative(outDir, fbx)}  ({scene.Meshes.Count} mesh, {scene.Clips.Count} animations; read {readMs} ms, write {sw.ElapsedMilliseconds - readMs} ms)");
-                    }
-                    catch (Exception e)
-                    {
-                        Interlocked.Increment(ref failed);
-                        log?.Invoke($"FAILED {Relative(root, prefab)}: {e.Message}");
-                    }
+                    Export(reader, prefab, texDone, false);
                 }
             });
+            foreach (string prefab in retry.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+            {
+                if (cancel.IsCancellationRequested) break;
+                GC.Collect();
+                log?.Invoke($"retrying {Relative(root, prefab)} alone (it ran out of memory in parallel)");
+                Export(new UnityReader(index), prefab, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), true);
+            }
             return $"{done} models exported, {skipped} prefabs without a mesh skipped, {failed} failed. Output: {outDir}";
         }
 

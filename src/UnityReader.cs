@@ -41,6 +41,30 @@ namespace UnityModelTool
 
         public int Count => _paths.Count;
         public string PathOf(string guid) => guid != null && _paths.TryGetValue(guid, out string p) ? p : null;
+
+        /// <summary>Every indexed file with this extension (".controller").</summary>
+        public IEnumerable<string> AllWithExtension(string ext) =>
+            _paths.Values.Where(p => p.EndsWith(ext, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        Dictionary<string, string> _byFileName;
+
+        /// <summary>Some indexed file with this file name ("Body.mat"), or null.</summary>
+        public string FindByFileName(string fileName)
+        {
+            lock (_paths)
+            {
+                if (_byFileName == null)
+                {
+                    _byFileName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (string p in _paths.Values)
+                    {
+                        string n = Path.GetFileName(p);
+                        if (!_byFileName.ContainsKey(n)) _byFileName[n] = p;
+                    }
+                }
+                return _byFileName.TryGetValue(fileName, out string f) ? f : null;
+            }
+        }
     }
 
     /// <summary>
@@ -76,169 +100,120 @@ namespace UnityModelTool
             return docs.FirstOrDefault(x => x.FileId == id) ?? (docs.Count == 1 ? docs[0] : null);
         }
 
-        // ---------------------------------------------------------------- prefab
+        // ---------------------------------------------------------------- animations
 
-        public Scene ReadPrefab(string prefabPath)
+        /// <summary>
+        /// Every clip the scene's Animators (controller, including blend trees and override controllers) and legacy
+        /// Animation components play, read for the transforms under their owner. Clips can be .anim files (generic or
+        /// humanoid) or clips inside model files.
+        /// </summary>
+        void ReadAnimations(Scene scene, List<(int node, Comp comp)> owners)
         {
-            var docs = UnityYaml.LoadFile(prefabPath);
-            var byId = new Dictionary<long, UDoc>();
-            foreach (var d in docs) byId[d.FileId] = d;
-
-            var scene = new Scene { Name = Path.GetFileNameWithoutExtension(prefabPath) };
-            var transformNode = new Dictionary<long, int>();
-            var roots = docs.Where(d => (d.Type == "Transform" || d.Type == "RectTransform") && d.Body["m_Father"].FileId == 0).ToList();
-            if (roots.Count == 0) throw new Exception("no root Transform");
-            foreach (var root in roots) AddTransform(root, -1, byId, scene, transformNode);
-
-            // components per GameObject
-            var meshCache = new Dictionary<string, int>();
-            var matCache = new Dictionary<string, int>();
-            foreach (var kv in transformNode)
-            {
-                var t = byId[kv.Key];
-                long goId = t.Body["m_GameObject"].FileId;
-                if (!byId.TryGetValue(goId, out UDoc go)) continue;
-                int node = kv.Value;
-                var comps = go.Body["m_Component"].Items.Select(c => c["component"].FileId).Where(byId.ContainsKey).Select(id => byId[id]).ToList();
-
-                var smr = comps.FirstOrDefault(c => c.Type == "SkinnedMeshRenderer");
-                var mf = comps.FirstOrDefault(c => c.Type == "MeshFilter");
-                var mr = comps.FirstOrDefault(c => c.Type == "MeshRenderer");
-                YNode meshRef = null, matList = null;
-                bool enabled = true;
-                if (smr != null) { meshRef = smr.Body["m_Mesh"]; matList = smr.Body["m_Materials"]; enabled = smr.Body["m_Enabled"].Str != "0"; }
-                else if (mf != null && mr != null) { meshRef = mf.Body["m_Mesh"]; matList = mr.Body["m_Materials"]; enabled = mr.Body["m_Enabled"].Str != "0"; }
-                if (meshRef != null && enabled)
-                {
-                    string key = meshRef.Guid + ":" + meshRef.FileId;
-                    if (!meshCache.TryGetValue(key, out int mi))
-                    {
-                        UDoc md = Resolve(meshRef, byId, out string mfile);
-                        mi = -1;
-                        if (md != null && md.Type == "Mesh")
-                        {
-                            try
-                            {
-                                scene.Meshes.Add(ReadMesh(md.Body));
-                                mi = scene.Meshes.Count - 1;
-                            }
-                            catch (Exception e) { Warnings.Add($"{scene.Name}: mesh {mfile}: {e.Message}"); }
-                        }
-                        else if (meshRef.Guid.StartsWith("0000000000000000", StringComparison.Ordinal)) Warnings.Add($"{scene.Name}: uses a Unity built-in mesh (cube, quad...): skipped");
-                        else if (meshRef.FileId != 0) Warnings.Add($"{scene.Name}: mesh not found (guid {meshRef.Guid}, not in this folder)");
-                        meshCache[key] = mi;
-                    }
-                    if (mi >= 0)
-                    {
-                        var sn = scene.Nodes[node];
-                        sn.Mesh = mi;
-                        foreach (var m in matList.Items)
-                        {
-                            string mk = m.Guid + ":" + m.FileId;
-                            if (!matCache.TryGetValue(mk, out int ma))
-                            {
-                                UDoc mdoc = Resolve(m, byId, out _);
-                                ma = -1;
-                                if (mdoc != null && mdoc.Type == "Material")
-                                {
-                                    scene.Materials.Add(ReadMaterial(mdoc.Body));
-                                    ma = scene.Materials.Count - 1;
-                                }
-                                matCache[mk] = ma;
-                            }
-                            sn.Materials.Add(ma);
-                        }
-                        if (smr != null && scene.Meshes[mi].Skinned)
-                            sn.Bones = smr.Body["m_Bones"].Items.Select(b => transformNode.TryGetValue(b.FileId, out int bn) ? bn : -1).ToArray();
-                    }
-                }
-            }
-
-            // animations: Animator controllers and legacy Animation components, played from the owner's transform
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int humanoidClips = 0;
-            foreach (var kv in transformNode)
+            var bound = new HashSet<int>();   // nodes whose clips' paths start there
+            foreach (var (ownerNode, comp) in owners)
             {
-                var t = byId[kv.Key];
-                if (!byId.TryGetValue(t.Body["m_GameObject"].FileId, out UDoc go)) continue;
-                foreach (var cref in go.Body["m_Component"].Items)
+                var refs = new List<ClipRef>();
+                HashSet<string> humanBones = null;
+                HumanAvatar avatar = null;
+                if (comp.Avatar.HasValue && IsYamlAsset(_index.PathOf(comp.Avatar.Value.Guid)))
                 {
-                    if (!byId.TryGetValue(cref["component"].FileId, out UDoc c)) continue;
-                    var clipFiles = new List<string>();
-                    HashSet<string> humanBones = null;
-                    HumanAvatar avatar = null;
-                    if (c.Type == "Animator")
+                    humanBones = HumanBones(comp.Avatar.Value.Guid);
+                    avatar = Avatar(comp.Avatar.Value.Guid, scene.Name);
+                }
+                if (comp.Picked != null) refs.AddRange(comp.Picked);
+                else
+                {
+                    if (comp.Animator && comp.Controller.HasValue && comp.Controller.Value.FileId != 0) ControllerClips(comp.Controller.Value.Guid, refs, 0);
+                    if (comp.Animation) foreach (var r in comp.Clips) AddClip(r.Guid, r.FileId, refs);
+                    // an Animator inside a rig an outer Animator already animates: nothing to guess
+                    if (refs.Count == 0 && comp.Timeline.Count == 0 && bound.Contains(ownerNode)) continue;
+                    if (refs.Count == 0 && (comp.Animator || comp.Animation))
+                        GuessClips(scene, ownerNode, refs, humanBones, avatar != null, comp.Avatar?.Guid);
+                    // clips its Timeline plays on it (lobby / showcase animations)
+                    foreach (var r in comp.Timeline) if (!refs.Any(x => x.File == r.File && x.FileId == r.FileId)) refs.Add(r);
+                }
+                int bindNode = BindingRoot(scene, ownerNode, refs);
+                if (refs.Count > 0) bound.Add(bindNode);
+                var kv = new KeyValuePair<long, int>(0, bindNode);
+
+                // clips inside model files
+                Dictionary<string, int> names = null;
+                foreach (var r in refs.Where(x => x.Model))
+                {
+                    if (!seen.Add(r.File + ":" + r.FileId)) continue;
+                    try
                     {
-                        ControllerClips(c.Body["m_Controller"], clipFiles, 0);
-                        humanBones = HumanBones(c.Body["m_Avatar"]);
-                        avatar = Avatar(c.Body["m_Avatar"], scene.Name);
+                        var model = Model(r.File);
+                        var clip = model.ClipOf(r.FileId);
+                        if (clip == null) continue;
+                        names = names ?? NodeNames(scene, ownerNode);
+                        Retarget(clip, model, names, ownerNode, scene);
+                        scene.Clips.Add(clip);
                     }
-                    else if (c.Type == "Animation")
+                    catch (Exception e) { Warn($"{scene.Name}: clip in {Path.GetFileName(r.File)}: {e.Message}"); }
+                }
+                var clipFiles = refs.Where(x => !x.Model).Select(x => x.File).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                Dictionary<string, int> byPath = null;
+                // humanoid clips are large: check and scan them in parallel up front (the pose solve below stays sequential)
+                var pre = new ConcurrentDictionary<string, (bool humanoid, bool used, HumanClipData data)>(StringComparer.OrdinalIgnoreCase);
+                if (avatar != null && clipFiles.Count > 0)
+                {
+                    byPath = NodePaths(scene, kv.Value);
+                    var paths = byPath;
+                    System.Threading.Tasks.Parallel.ForEach(clipFiles.Where(x => !seen.Contains(x)), file =>
                     {
-                        foreach (var a in c.Body["m_Animations"].Items) AddClipFile(a, clipFiles);
-                        AddClipFile(c.Body["m_Animation"], clipFiles);
-                    }
-                    Dictionary<string, int> byPath = null;
-                    // humanoid clips are large: check and scan them in parallel up front (the pose solve below stays sequential)
-                    var pre = new ConcurrentDictionary<string, (bool humanoid, bool used, HumanClipData data)>(StringComparer.OrdinalIgnoreCase);
-                    if (avatar != null && clipFiles.Count > 0)
-                    {
-                        byPath = NodePaths(scene, kv.Value);
-                        var paths = byPath;
-                        System.Threading.Tasks.Parallel.ForEach(clipFiles.Where(x => !seen.Contains(x)), file =>
-                        {
-                            try
-                            {
-                                var (h, u) = ClipHeader(file, paths, humanBones);
-                                pre[file] = (h, u, h ? ScanHumanClip(file) : null);
-                            }
-                            catch (Exception) { /* reported again by the sequential pass */ }
-                        });
-                    }
-                    foreach (string f in clipFiles)
-                    {
-                        if (!seen.Add(f)) continue;
                         try
                         {
-                            // Cheap pre-check: skip clips that move none of this model's (non-human) bones without
-                            // parsing them. Humanoid clips can be 1 MB+ each and one controller can list 100+ of them.
-                            byPath = byPath ?? NodePaths(scene, kv.Value);
-                            bool humanoid, used;
-                            HumanClipData hdata = null;
-                            if (pre.TryGetValue(f, out var p)) { humanoid = p.humanoid; used = p.used; hdata = p.data; }
-                            else (humanoid, used) = ClipHeader(f, byPath, humanBones);
-                            if (humanoid && avatar == null) humanoidClips++;
-                            if (humanoid && avatar != null)
-                            {
-                                // muscle curves -> human bones; the YAML parse is only needed for extra (non-human) bone curves
-                                Clip generic = null;
-                                if (used)
-                                {
-                                    var doc = Docs(f).FirstOrDefault(d => d.Type == "AnimationClip");
-                                    if (doc != null) generic = ReadClip(doc.Body, scene, kv.Value, humanBones);
-                                    _fileCache.TryRemove(f, out _);
-                                }
-                                scene.Clips.Add(ReadHumanClip(hdata ?? ScanHumanClip(f), avatar, scene, kv.Value, byPath, generic));
-                                continue;
-                            }
-                            if (!used) continue;
-                            var clipDoc = Docs(f).FirstOrDefault(d => d.Type == "AnimationClip");
-                            if (clipDoc != null)
-                            {
-                                var clip = ReadClip(clipDoc.Body, scene, kv.Value, humanoid ? humanBones : null);
-                                clip.Humanoid = humanoid;
-                                scene.Clips.Add(clip);
-                            }
+                            var (h, u) = ClipHeader(file, paths, humanBones);
+                            pre[file] = (h, u, h ? ScanHumanClip(file) : null);
                         }
-                        catch (Exception e) { Warnings.Add($"{scene.Name}: clip {Path.GetFileName(f)}: {e.Message}"); }
+                        catch (Exception) { /* reported again by the sequential pass */ }
+                    });
+                }
+                foreach (string f in clipFiles)
+                {
+                    if (!seen.Add(f)) continue;
+                    try
+                    {
+                        // Cheap pre-check: skip clips that move none of this model's (non-human) bones without
+                        // parsing them. Humanoid clips can be 1 MB+ each and one controller can list 100+ of them.
+                        byPath = byPath ?? NodePaths(scene, kv.Value);
+                        bool humanoid, used;
+                        HumanClipData hdata = null;
+                        if (pre.TryGetValue(f, out var p)) { humanoid = p.humanoid; used = p.used; hdata = p.data; }
+                        else (humanoid, used) = ClipHeader(f, byPath, humanBones);
+                        if (humanoid && avatar == null) humanoidClips++;
+                        if (humanoid && avatar != null)
+                        {
+                            // muscle curves -> human bones; the YAML parse is only needed for extra (non-human) bone curves
+                            Clip generic = null;
+                            if (used)
+                            {
+                                var doc = Docs(f).FirstOrDefault(d => d.Type == "AnimationClip");
+                                if (doc != null) generic = ReadClip(doc.Body, scene, kv.Value, humanBones);
+                                _fileCache.TryRemove(f, out _);
+                            }
+                            scene.Clips.Add(ReadHumanClip(hdata ?? ScanHumanClip(f), avatar, scene, kv.Value, byPath, generic));
+                            continue;
+                        }
+                        if (!used) continue;
+                        var clipDoc = Docs(f).FirstOrDefault(d => d.Type == "AnimationClip");
+                        if (clipDoc != null)
+                        {
+                            var clip = ReadClip(clipDoc.Body, scene, kv.Value, humanoid ? humanBones : null);
+                            clip.Humanoid = humanoid;
+                            scene.Clips.Add(clip);
+                        }
                     }
+                    catch (Exception e) { Warnings.Add($"{scene.Name}: clip {Path.GetFileName(f)}: {e.Message}"); }
                 }
             }
             scene.Clips.RemoveAll(c => c.Tracks.Count == 0);
             scene.HumanoidClips = humanoidClips;
             if (humanoidClips > 0)
                 Warnings.Add($"{scene.Name}: {humanoidClips} humanoid (muscle) clips without a usable humanoid Avatar: only extra bones are animated");
-            return scene;
         }
 
         /// <summary>Path (relative to <paramref name="owner"/>) of every node under it, as animation curves name them.</summary>
@@ -294,16 +269,17 @@ namespace UnityModelTool
         readonly ConcurrentDictionary<string, HumanAvatar> _humanAvatars = new ConcurrentDictionary<string, HumanAvatar>(StringComparer.OrdinalIgnoreCase);
 
         /// <summary>The humanoid data of an Animator's Avatar (null if there is none or it is not humanoid).</summary>
-        HumanAvatar Avatar(YNode avatarRef, string sceneName)
+        HumanAvatar Avatar(string avatarGuid, string sceneName)
         {
-            string f = _index.PathOf(avatarRef.Guid);
+            string f = _index.PathOf(avatarGuid);
             if (f == null) return null;
             return _humanAvatars.GetOrAdd(f, file =>
             {
                 try
                 {
                     var doc = Docs(file).FirstOrDefault(d => d.Type == "Avatar");
-                    var a = doc == null ? null : HumanAvatar.Load(doc.Body);
+                    // generic (non-humanoid) avatars are normal: nothing to solve
+                    var a = doc == null || !doc.Body["m_Avatar"]["m_Human"]["data"]["m_Skeleton"]["data"]["m_Node"].Items.Any() ? null : HumanAvatar.Load(doc.Body);
                     _fileCache.TryRemove(file, out _);
                     return a;
                 }
@@ -312,9 +288,9 @@ namespace UnityModelTool
         }
 
         /// <summary>Names of the bones an Avatar maps to human bones (m_HumanDescription.m_Human), by a line scan.</summary>
-        HashSet<string> HumanBones(YNode avatarRef)
+        HashSet<string> HumanBones(string avatarGuid)
         {
-            string f = _index.PathOf(avatarRef.Guid);
+            string f = _index.PathOf(avatarGuid);
             if (f == null) return null;
             return _avatars.GetOrAdd(f, file =>
             {
@@ -330,59 +306,67 @@ namespace UnityModelTool
             });
         }
 
-        void AddTransform(UDoc t, int parent, Dictionary<long, UDoc> byId, Scene scene, Dictionary<long, int> map)
+        /// <summary>A clip reference: an .anim file, or a clip (by fileID) inside a model file.</summary>
+        struct ClipRef { public string File; public long FileId; public bool Model; }
+
+        static bool IsYamlAsset(string f) => f != null && f.EndsWith(".asset", StringComparison.OrdinalIgnoreCase);
+
+        void AddClip(string guid, long fileId, List<ClipRef> list)
         {
-            string name = "node";
-            bool active = true;
-            if (byId.TryGetValue(t.Body["m_GameObject"].FileId, out UDoc go))
-            {
-                name = go.Body["m_Name"].Str;
-                active = go.Body["m_IsActive"].Str != "0";
-            }
-            int i = scene.AddNode(name, parent);
-            var n = scene.Nodes[i];
-            n.T = t.Body["m_LocalPosition"].V3;
-            n.R = t.Body["m_LocalRotation"].Q.Normalized;
-            n.S = t.Body["m_LocalScale"].V3;
-            n.Active = active && (parent < 0 || scene.Nodes[parent].Active);
-            map[t.FileId] = i;
-            foreach (var c in t.Body["m_Children"].Items)
-                if (byId.TryGetValue(c.FileId, out UDoc child)) AddTransform(child, i, byId, scene, map);
+            string f = _index.PathOf(guid);
+            if (f == null || fileId == 0) return;
+            if (f.EndsWith(".anim", StringComparison.OrdinalIgnoreCase)) { if (!list.Any(x => x.File == f)) list.Add(new ClipRef { File = f }); }
+            else if (ModelAsset.IsModelFile(f) && !list.Any(x => x.File == f && x.FileId == fileId)) list.Add(new ClipRef { File = f, FileId = fileId, Model = true });
         }
 
-        void AddClipFile(YNode reference, List<string> list)
-        {
-            string f = _index.PathOf(reference.Guid);
-            if (f != null && f.EndsWith(".anim", StringComparison.OrdinalIgnoreCase) && !list.Contains(f)) list.Add(f);
-        }
+        void AddClip(YNode reference, List<ClipRef> list) => AddClip(reference.Guid, reference.FileId, list);
 
         /// <summary>Every clip a controller can play: all motion references, including blend trees and overrides.</summary>
-        void ControllerClips(YNode controllerRef, List<string> list, int depth)
+        void ControllerClips(string controllerGuid, List<ClipRef> list, int depth)
         {
-            string f = _index.PathOf(controllerRef.Guid);
-            if (f == null || depth > 3) return;
+            string f = _index.PathOf(controllerGuid);
+            if (f == null || depth > 3 || ModelAsset.IsModelFile(f)) return;
             foreach (var d in Docs(f))
             {
-                if (d.Type == "AnimatorState") AddClipFile(d.Body["m_Motion"], list);
-                else if (d.Type == "BlendTree") foreach (var c in d.Body["m_Childs"].Items) AddClipFile(c["m_Motion"], list);
+                if (d.Type == "AnimatorState") AddClip(d.Body["m_Motion"], list);
+                else if (d.Type == "BlendTree") foreach (var c in d.Body["m_Childs"].Items) AddClip(c["m_Motion"], list);
                 else if (d.Type == "AnimatorOverrideController")
                 {
                     foreach (var c in d.Body["m_Clips"].Items)
                     {
-                        AddClipFile(c["m_OverrideClip"], list);
-                        AddClipFile(c["m_OriginalClip"], list);
+                        AddClip(c["m_OverrideClip"], list);
+                        AddClip(c["m_OriginalClip"], list);
                     }
-                    ControllerClips(d.Body["m_Controller"], list, depth + 1);
+                    ControllerClips(d.Body["m_Controller"].Guid, list, depth + 1);
                 }
             }
         }
 
         // ---------------------------------------------------------------- material
 
+        /// <summary>
+        /// Material properties in one shape: older Unity writes each of m_TexEnvs / m_Floats / m_Colors as a list of
+        /// one-key maps ("- _MainTex: ..."), newer Unity as one map ("_MainTex: ..."). Returns the list shape.
+        /// </summary>
+        static YNode SavedProperties(YNode p)
+        {
+            YNode AsList(YNode n) => n.Map == null ? n
+                : new YNode { List = n.Map.Select(kv => new YNode { Map = new Dictionary<string, YNode> { [kv.Key] = kv.Value } }).ToList() };
+            return new YNode
+            {
+                Map = new Dictionary<string, YNode>
+                {
+                    ["m_TexEnvs"] = AsList(p["m_TexEnvs"]),
+                    ["m_Floats"] = AsList(p["m_Floats"]),
+                    ["m_Colors"] = AsList(p["m_Colors"]),
+                },
+            };
+        }
+
         MaterialData ReadMaterial(YNode m)
         {
             var mat = new MaterialData { Name = m["m_Name"].Str };
-            var props = m["m_SavedProperties"];
+            var props = SavedProperties(m["m_SavedProperties"]);
             string Tex(string name)
             {
                 foreach (var e in props["m_TexEnvs"].Items)
@@ -394,7 +378,9 @@ namespace UnityModelTool
                 foreach (var e in props["m_Floats"].Items) if (e.Has(name)) return e[name].F;
                 return null;
             }
-            mat.Texture = Tex("_MainTex") ?? Tex("_BaseMap") ?? Tex("_BaseColorMap") ?? Tex("_Albedo");
+            string main = ShaderMainTexture(m["m_Shader"]);
+            mat.Texture = (main != null ? Tex(main) : null) ?? Tex("_MainTex") ?? Tex("_BaseMap") ?? Tex("_BaseColorMap") ?? Tex("_Albedo")
+                          ?? GuessMainTexture(props);
             // _AlphaR is transparency only for shaders that declare it and cut/blend with it (DiffuseAlphaSplit);
             // others keep a mask there (DiffuseWrap's "_ase" textures)
             var shader = ShaderInfo(m["m_Shader"]);
@@ -404,38 +390,100 @@ namespace UnityModelTool
                 mat.AlphaTexture = null; // shader not in the folder: Grim Soul names its mask textures "*_ase"
             if (mat.Texture != null && !IsImage(mat.Texture)) mat.Texture = null;
             if (mat.AlphaTexture != null && !IsImage(mat.AlphaTexture)) mat.AlphaTexture = null;
-            foreach (var e in props["m_Colors"].Items)
-                if (e.Has("_Color"))
-                {
-                    var c = e["_Color"];
-                    mat.Color = new[] { c["r"].F, c["g"].F, c["b"].F, c["a"].F };
-                }
+            foreach (string colorName in new[] { "_BaseColor", "_Color" })
+                foreach (var e in props["m_Colors"].Items)
+                    if (e.Has(colorName))
+                    {
+                        var c = e[colorName];
+                        mat.Color = new[] { c["r"].F, c["g"].F, c["b"].F, c["a"].F };
+                    }
             mat.Cutoff = Float("_Cutoff") ?? 0.5f;
             // Standard shader: _Mode 1 cutout, 2 fade, 3 transparent; custom shaders: alpha test or blending in the source
             bool builtin = string.IsNullOrEmpty(m["m_Shader"].Guid) || m["m_Shader"].Guid.StartsWith("0000000000000000", StringComparison.Ordinal);
-            mat.AlphaCut = mat.AlphaTexture != null || (builtin || shader.known && shader.standardModes ? (Float("_Mode") ?? 0) >= 1 : shader.alpha);
+            int queue = m["m_CustomRenderQueue"].I;
+            if (builtin || shader.known && shader.standardModes) mat.AlphaCut = (Float("_Mode") ?? 0) >= 1;
+            else if (shader.known && shader.perMaterial)
+            {
+                // opaque by default; the material switches clipping / blending on (Toony Colors, URP Lit...)
+                string kw = " " + m["m_ShaderKeywords"].Str + " " + string.Join(" ", m["m_ValidKeywords"].Items.Select(x => x.Str)) + " ";
+                bool on(string name) => (Float(name) ?? 0) > 0.5f;
+                mat.AlphaCut = kw.Contains(" _ALPHATEST_ON ") || kw.Contains(" _ALPHABLEND_ON ") || kw.Contains(" _ALPHAPREMULTIPLY_ON ")
+                               || kw.Contains(" _SURFACE_TYPE_TRANSPARENT ") || on("_UseAlphaTest") || on("_AlphaClip") || on("_Surface")
+                               || (Float("_DstBlend") ?? 0) != 0 || queue >= 2450;
+            }
+            else mat.AlphaCut = shader.alpha;
+            mat.AlphaCut |= mat.AlphaTexture != null;
+            // effects (ghosts, glows, auras): transparent shaders drawn after the solid geometry
+            mat.Effect = mat.AlphaTexture == null && (shader.known && shader.transparent || queue >= 3000);
             return mat;
         }
 
-        readonly ConcurrentDictionary<string, (bool known, bool alphaR, bool alpha, bool standardModes)> _shaders =
-            new ConcurrentDictionary<string, (bool, bool, bool, bool)>(StringComparer.OrdinalIgnoreCase);
+        /// <summary>
+        /// For custom shaders with their own texture names: the most colour-like texture that is set (not a normal,
+        /// mask, emission... map), or else any texture that is set.
+        /// </summary>
+        string GuessMainTexture(YNode props)
+        {
+            string[] notColor = { "normal", "bump", "nrm", "mask", "emis", "metal", "rough", "spec", "occlu", "height", "parallax",
+                                  "detail", "noise", "ramp", "matcap", "cube", "refl", "light", "dissolve", "flow", "alphar", "dist", "gloss" };
+            string[] color = { "albedo", "diffuse", "main", "base", "color", "colour", "tex", "skin" };
+            string best = null; int bestScore = int.MinValue;
+            foreach (var e in props["m_TexEnvs"].Items)
+                foreach (var kv in e.Map ?? new Dictionary<string, YNode>())
+                {
+                    string file = _index.PathOf(kv.Value["m_Texture"].Guid);
+                    if (file == null || !IsImage(file)) continue;
+                    string n = kv.Key.ToLowerInvariant();
+                    int score = notColor.Any(n.Contains) ? -10 : 0;
+                    if (color.Any(n.Contains)) score += 5;
+                    if (score > bestScore) { bestScore = score; best = file; }
+                }
+            return best;
+        }
 
-        /// <summary>What a material's shader does with alpha, read from its .shader source (unknown for built-in shaders).</summary>
-        (bool known, bool alphaR, bool alpha, bool standardModes) ShaderInfo(YNode shaderRef)
+        readonly ConcurrentDictionary<string, string> _mainTex = new ConcurrentDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The texture property a shader marks [MainTexture] (null if none, or the shader is not in the folder).</summary>
+        string ShaderMainTexture(YNode shaderRef)
+        {
+            string file = _index.PathOf(shaderRef.Guid);
+            if (file == null || !file.EndsWith(".shader", StringComparison.OrdinalIgnoreCase)) return null;
+            return _mainTex.GetOrAdd(file, f =>
+            {
+                try
+                {
+                    var match = System.Text.RegularExpressions.Regex.Match(File.ReadAllText(f), @"\[MainTexture\][^\n_]*(_\w+)\s*\(");
+                    return match.Success ? match.Groups[1].Value : "";
+                }
+                catch (IOException) { return ""; }
+            }) is string r && r.Length > 0 ? r : null;
+        }
+
+        readonly ConcurrentDictionary<string, (bool known, bool alphaR, bool alpha, bool standardModes, bool perMaterial, bool transparent)> _shaders =
+            new ConcurrentDictionary<string, (bool, bool, bool, bool, bool, bool)>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// What a material's shader does with alpha, read from its .shader source (unknown for built-in shaders):
+        /// alpha: it clips or blends; perMaterial: only when the material turns it on (Blend [_SrcBlend] [_DstBlend],
+        /// an _ALPHATEST_ON toggle); transparent: it always blends (Transparent queue, a fixed alpha/additive Blend).
+        /// </summary>
+        (bool known, bool alphaR, bool alpha, bool standardModes, bool perMaterial, bool transparent) ShaderInfo(YNode shaderRef)
         {
             string guid = shaderRef.Guid;
-            if (string.IsNullOrEmpty(guid)) return (false, false, false, false);
+            if (string.IsNullOrEmpty(guid)) return default;
             return _shaders.GetOrAdd(guid, g =>
             {
                 string path = _index.PathOf(g);
-                if (path == null || !path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return (false, false, false, false);
+                if (path == null || !path.EndsWith(".shader", StringComparison.OrdinalIgnoreCase) || !File.Exists(path)) return default;
                 string src = File.ReadAllText(path);
                 string low = src.ToLowerInvariant();
-                bool alpha = low.Contains("alphatest") || low.Contains("clip(") || low.Contains("transparentcutout") || low.Contains("alpha:") || low.Contains("\"queue\"=\"transparent")
-                             || System.Text.RegularExpressions.Regex.IsMatch(low, @"\bblend\s+(srcalpha|one\s+oneminussrcalpha)");
+                var rx = System.Text.RegularExpressions.Regex.IsMatch(low, @"\bblend\s+(srcalpha|one\s+one)");
+                bool transparent = low.Contains("\"queue\"=\"transparent") || low.Contains("alpha:") || rx;
+                bool alpha = transparent || low.Contains("alphatest") || low.Contains("clip(") || low.Contains("transparentcutout");
+                bool perMaterial = !transparent && (low.Contains("blend [_srcblend]") || src.Contains("_ALPHATEST_ON") || src.Contains("_SURFACE_TYPE_TRANSPARENT"));
                 bool declaresAlphaR = System.Text.RegularExpressions.Regex.IsMatch(src, @"(?m)^\s*(\[[^\]]*\]\s*)*_AlphaR\s*\(");
                 bool modes = low.Contains("_mode") && low.Contains("_alphatest_on");
-                return (true, declaresAlphaR && alpha, alpha, modes);
+                return (true, declaresAlphaR && alpha, alpha, modes, perMaterial, transparent);
             });
         }
 

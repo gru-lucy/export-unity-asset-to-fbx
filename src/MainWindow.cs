@@ -23,6 +23,9 @@ namespace UnityModelTool
         readonly Viewer _viewer = new Viewer();
         readonly ComboBox _clips = new ComboBox { MinWidth = 180 };
         readonly Button _play = new Button { Content = "▶ Play", MinWidth = 70 };
+        readonly Button _addAnims = new Button { Content = "Add animations…", Margin = new Thickness(4, 0, 4, 0), Padding = new Thickness(6, 0, 6, 0),
+            ToolTip = "Play a .controller, .anim or FBX's clips on this model (for prefabs whose controller is set from code)" };
+        string _modelPath;
         readonly Slider _timeline = new Slider { Minimum = 0, Maximum = 1, MinWidth = 200 };
         readonly TextBlock _timeLabel = new TextBlock { VerticalAlignment = VerticalAlignment.Center, MinWidth = 90, Margin = new Thickness(6, 0, 6, 0) };
         readonly ComboBox _speed = new ComboBox { Width = 64 };
@@ -107,6 +110,8 @@ namespace UnityModelTool
             controls.Children.Add(new TextBlock { Text = "Speed ", VerticalAlignment = VerticalAlignment.Center });
             controls.Children.Add(_speed);
             controls.Children.Add(_bones);
+            controls.Children.Insert(controls.Children.IndexOf(_play), _addAnims);
+            _addAnims.Click += (s, e) => AddAnimations();
             controls.Children.Add(new TextBlock { Text = "   drag: orbit · right-drag: pan · wheel: zoom · double-click: frame", Foreground = Brushes.Gray, VerticalAlignment = VerticalAlignment.Center });
             foreach (var sp in new[] { "0.25", "0.5", "1", "2" }) _speed.Items.Add(sp);
             _speed.SelectedItem = "1";
@@ -188,16 +193,18 @@ namespace UnityModelTool
                 {
                     var index = new GuidIndex(_root);
                     var files = Directory.EnumerateFiles(_root, "*.*", SearchOption.AllDirectories)
-                        .Where(f => f.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase))
+                        .Where(f => f.EndsWith(".prefab", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase)
+                                 || f.EndsWith(".unity", StringComparison.OrdinalIgnoreCase))
                         .OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
                     return (index, files);
                 });
                 _index = result.index;
                 _files = result.files;
+                UnityReader.ClearModels();
                 BuildTree();
                 foreach (var b in _actions) b.IsEnabled = true;
-                Status($"{_root}: {_files.Count} prefabs/FBX, {_index.Count} assets indexed.");
-                Log($"Opened {_root} ({_files.Count} prefabs/FBX files, {_index.Count} .meta files)");
+                Status($"{_root}: {_files.Count} prefabs/models/scenes, {_index.Count} assets indexed.");
+                Log($"Opened {_root} ({_files.Count} prefabs, FBX models and scenes, {_index.Count} .meta files)");
             }
             catch (Exception e) { Status("Failed: " + e.Message); Log("FAILED opening folder: " + e); }
             finally { Busy(false); }
@@ -225,8 +232,9 @@ namespace UnityModelTool
             {
                 string rel = Jobs.Relative(_root, Path.GetDirectoryName(file));
                 var parent = FolderItem(rel);
-                bool fbx = file.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
-                parent.Items.Add(new TreeViewItem { Header = (fbx ? "🧊 " : "▫ ") + Path.GetFileName(file), Tag = file });
+                string icon = file.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase) ? "🧊 "
+                            : file.EndsWith(".unity", StringComparison.OrdinalIgnoreCase) ? "🌄 " : "▫ ";
+                parent.Items.Add(new TreeViewItem { Header = icon + Path.GetFileName(file), Tag = file });
             }
             _tree.Items.Add(rootItem);
         }
@@ -297,13 +305,15 @@ namespace UnityModelTool
                 var (scene, textures) = await Task.Run(() =>
                 {
                     Scene s;
-                    if (path.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase)) s = FbxImporter.Read(path);
+                    bool inFolder = _index != null && path.StartsWith(_root, StringComparison.OrdinalIgnoreCase);
+                    bool fbx = path.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
+                    // an FBX outside the open Unity folder is shown as the file says; inside it, as Unity imports it
+                    if (fbx && !inFolder) s = FbxImporter.Read(path);
                     else
                     {
-                        if (_index == null || !path.StartsWith(_root, StringComparison.OrdinalIgnoreCase))
-                            throw new Exception("open the Unity folder that contains this prefab first");
+                        if (!inFolder) throw new Exception("open the Unity folder that contains this file first");
                         var r = new UnityReader(_index);
-                        s = r.ReadPrefab(path);
+                        s = fbx ? r.ReadModelFile(path) : r.ReadPrefab(path);
                         warnings.AddRange(r.Warnings);
                     }
                     var tex = Viewer.LoadTextures(s, w => { lock (warnings) warnings.Add(w); });
@@ -311,11 +321,9 @@ namespace UnityModelTool
                 });
                 if (id != _loadId) return;
                 _viewer.Load(scene, textures);
+                _modelPath = path;
                 foreach (string w in warnings) Log("  warning: " + w);
-                _clips.Items.Clear();
-                _clips.Items.Add("(rest pose)");
-                foreach (var c in scene.Clips) _clips.Items.Add(c.Name);
-                _clips.SelectedIndex = scene.Clips.Count > 0 ? 1 : 0;
+                FillClips(scene, scene.Clips.Count > 0 ? 1 : 0);
                 if (scene.Clips.Count > 0) { _viewer.Play(true); UpdatePlayButton(); }
                 ShowInfo(scene, path);
                 Status(Path.GetFileName(path) + (scene.HumanoidClips > 0
@@ -331,6 +339,47 @@ namespace UnityModelTool
                 Status("Can't show " + Path.GetFileName(path) + ": " + e.Message);
                 Log($"FAILED {path}: {e.Message}");
             }
+        }
+
+        void FillClips(Scene scene, int select)
+        {
+            _clips.Items.Clear();
+            _clips.Items.Add("(rest pose)");
+            foreach (var c in scene.Clips) _clips.Items.Add(c.Name);
+            _clips.SelectedIndex = Math.Min(select, scene.Clips.Count);
+        }
+
+        /// <summary>Loads the clips of a controller / .anim / FBX the user picks onto the model on screen.</summary>
+        async void AddAnimations()
+        {
+            var scene = _viewer.Scene;
+            if (scene == null || _index == null) { Status("Open a Unity folder and a model first."); return; }
+            var d = new Microsoft.Win32.OpenFileDialog
+            {
+                Title = "Animations to play on " + scene.Name,
+                Filter = "Animations (*.controller, *.overrideController, *.anim, *.fbx)|*.controller;*.overrideController;*.anim;*.fbx|All files|*.*",
+                InitialDirectory = _root,
+            };
+            if (d.ShowDialog(this) != true) return;
+            string file = d.FileName;
+            _viewer.SetClip(null);   // back to the rest pose: humanoid clips are solved from it
+            UpdatePlayButton();
+            ShowLoading(Path.GetFileName(file));
+            try
+            {
+                int before = scene.Clips.Count;
+                var r = new UnityReader(_index);
+                int added = await Task.Run(() => r.AddAnimations(scene, file));
+                foreach (string w in r.Warnings) Log("  warning: " + w);
+                FillClips(scene, added > 0 ? before + 1 : 0);
+                if (added > 0) { _viewer.Play(true); UpdatePlayButton(); }
+                ShowInfo(scene, _modelPath);
+                Status(added > 0 ? $"{added} animations added from {Path.GetFileName(file)}"
+                                 : $"{Path.GetFileName(file)}: none of its clips move this model's bones");
+                Log($"Add animations {file} -> {scene.Name}: {added} clips");
+            }
+            catch (Exception e) { Status("Can't add animations: " + e.Message); Log($"FAILED adding {file}: {e.Message}"); }
+            finally { _loading.Visibility = Visibility.Collapsed; }
         }
 
         void ShowInfo(Scene s, string path)

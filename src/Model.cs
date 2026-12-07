@@ -325,6 +325,8 @@ namespace UnityModelTool
         public float[] BoneWeight;
         /// <summary>Unity bind poses: bone world-to-local * mesh local-to-world at bind time.</summary>
         public M4[] BindPoses;
+        /// <summary>Model files: the name of each bone (in bone-index order), to match a prefab's bone list.</summary>
+        public string[] BoneNames;
         public bool Skinned => BoneIndex != null && BindPoses != null && BindPoses.Length > 0;
     }
 
@@ -340,6 +342,8 @@ namespace UnityModelTool
         public float[] Color = { 1, 1, 1, 1 };
         public float Cutoff = 0.5f;
         public bool AlphaCut;
+        /// <summary>Always-transparent shader (ghosts, glows, auras): the viewer draws it see-through, after solid parts.</summary>
+        public bool Effect;
     }
 
     /// <summary>One animated node in a clip: keys baked at the clip's frame rate (any of T/R/S may be null).</summary>
@@ -360,6 +364,8 @@ namespace UnityModelTool
         public bool Loop;
         /// <summary>Humanoid (muscle) clip, solved to bone rotations with the Animator's Avatar.</summary>
         public bool Humanoid;
+        /// <summary>FBX takes: time (s) in the file where the clip starts (its tracks' time 0).</summary>
+        public float Start;
         public List<Track> Tracks = new List<Track>();
     }
 
@@ -372,6 +378,14 @@ namespace UnityModelTool
         public List<Clip> Clips = new List<Clip>();
         /// <summary>Humanoid clips the controller uses that could not be played (no usable humanoid Avatar).</summary>
         public int HumanoidClips;
+        /// <summary>Nodes with an Animator / Animation component, with the guid of their Avatar (null: none).</summary>
+        public List<(int node, string avatarGuid)> AnimatorNodes = new List<(int, string)>();
+        /// <summary>Guids of the model files and mesh assets the scene was built from.</summary>
+        public HashSet<string> SourceGuids = new HashSet<string>();
+        /// <summary>Set by the FBX importer: node 0 is a wrapper holding the file's axis conversion and unit scale.</summary>
+        public bool FbxWrapper;
+        public double FbxUnit = 1;
+        public M4 FbxAxes = M4.Identity;
 
         public int AddNode(string name, int parent)
         {

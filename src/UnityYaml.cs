@@ -124,6 +124,51 @@ namespace UnityModelTool
                     _text[i] = n == 0 ? l : l.Substring(n);
                     _seq[i] = _text[i].Length > 0 && _text[i][0] == '-' && (_text[i].Length == 1 || _text[i][1] == ' ');
                 }
+                // Unity wraps long lines: "{fileID: 123, guid: abc,\n    type: 3}" and long plain values continue on
+                // deeper-indented lines. Join them back (the continuation lines become blank).
+                for (int i = 0; i < count; i++)
+                {
+                    string t = _text[i];
+                    if (t.Length == 0) continue;
+                    int colon = t.IndexOf(": ", StringComparison.Ordinal);
+                    bool hasValue = colon > 0 && colon + 2 < t.Length && t[colon + 2] != '|' && t[colon + 2] != '>';
+                    int open = Depth(t);
+                    int j = i + 1;
+                    while (j < count && _text[j].Length > 0 && _ind[j] > _ind[i] && (open > 0 || (hasValue && !_seq[i] && !LooksLikeKey(_text[j]))))
+                    {
+                        t += " " + _text[j];
+                        open += Depth(_text[j]);
+                        _text[j] = "";
+                        j++;
+                        if (open <= 0 && !hasValue) break;
+                    }
+                    _text[i] = t;
+                    i = j - 1;
+                }
+            }
+
+            /// <summary>Unclosed { and [ on a line (outside quotes).</summary>
+            static int Depth(string s)
+            {
+                int d = 0; char q = '\0';
+                foreach (char c in s)
+                {
+                    if (q != '\0') { if (c == q) q = '\0'; continue; }
+                    if (c == '\'' || c == '"') q = c;
+                    else if (c == '{' || c == '[') d++;
+                    else if (c == '}' || c == ']') d--;
+                }
+                return d;
+            }
+
+            /// <summary>"name: value" / "name:" (a key) rather than the continuation of a wrapped value.</summary>
+            static bool LooksLikeKey(string s)
+            {
+                if (s.StartsWith("- ", StringComparison.Ordinal)) return true;
+                int c = s.IndexOf(':');
+                if (c <= 0 || (c + 1 < s.Length && s[c + 1] != ' ')) return false;
+                for (int k = 0; k < c; k++) if (!(char.IsLetterOrDigit(s[k]) || s[k] == '_' || s[k] == '.' || s[k] == '-')) return false;
+                return true;
             }
 
             void SkipBlank()
